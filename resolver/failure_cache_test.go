@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +25,7 @@ import (
 	"github.com/miekg/dns"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/mock"
 )
 
@@ -32,6 +35,29 @@ func (e *failureEntries) Put(key failureID, failure *resolutionFailure, ttl time
 	defer e.lock.Unlock()
 
 	e.put(key, failure, time.Now().Add(ttl))
+}
+
+// below is the resolver below those that a spec is about: it notes the request as it came, and
+// hands it to the next resolver if it has one. Without one it gives no reply.
+type below struct {
+	typed
+	NextResolver
+
+	request *Request
+}
+
+func (*below) IsEnabled() bool { return true }
+
+func (*below) LogConfig(*logrus.Entry) {}
+
+func (r *below) Resolve(ctx context.Context, request *Request) (*Response, error) {
+	r.request = request
+
+	if r.next == nil {
+		return nil, errors.New("no reply")
+	}
+
+	return r.next.Resolve(ctx, request)
 }
 
 // A query whose resolution failed is not asked again at once (RFC 9520 §3.2): the failure of the
@@ -1816,5 +1842,357 @@ var _ = Describe("The cache of resolution failures", func() {
 			Expect(most.Load()).Should(BeEquivalentTo(failureCacheSize))
 			Expect(entries.held.Len()).Should(Equal(failureCacheSize))
 		})
+	})
+})
+
+// While a failure is kept, a resolver "MUST NOT send any corresponding outgoing queries" (RFC 9520
+// section 3.2): what names a failure is the query as it goes out, and whether it came with an OPT
+// record, by which its reply is taken (see takenFor). So the key is compared with that query here.
+var _ = Describe("The key of a resolution failure, and the query as it goes out", func() {
+	// part is one form of one part of a query: set makes it so, and is nil for no OPT record
+	type part struct {
+		name string
+		set  func(query *dns.Msg)
+	}
+
+	option := func(name string, option dns.EDNS0) part {
+		return part{name, func(query *dns.Msg) {
+			opt := query.IsEdns0()
+			opt.Option = append(opt.Option, option)
+		}}
+	}
+
+	// subnet is a client subnet option as its octets: a client can send address bits beyond the
+	// prefix, which the option of the library is packed without
+	subnet := func(name string, family, prefix, scope byte, address ...byte) part {
+		data := append([]byte{0, family, prefix, scope}, address...)
+
+		return option("the subnet "+name, &dns.EDNS0_LOCAL{Code: dns.EDNS0SUBNET, Data: data})
+	}
+
+	sized := func(size uint16, do bool) part {
+		name := fmt.Sprintf("the payload size %d", size)
+		if do {
+			name += " and DO"
+		}
+
+		return part{name, func(query *dns.Msg) { query.SetEdns0(size, do) }}
+	}
+
+	text := func() dns.RR {
+		return &dns.TXT{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeTXT, Class: dns.ClassINET}, Txt: []string{"text"}}
+	}
+
+	// the headers that go with every option: as clients send it, with the flag that the key
+	// leaves out of such a query, and in another form
+	optioned := []part{
+		{"RD", func(*dns.Msg) {}},
+		{"RD and AD", func(query *dns.Msg) { query.AuthenticatedData = true }},
+		{"RD and Z, a flag that a query does not have", func(query *dns.Msg) { query.Zero = true }},
+	}
+	// the other headers, which go with every OPT record and without an option
+	headers := []part{
+		{"RD, and the name in capitals", func(query *dns.Msg) { query.Question[0].Name = "EXAMPLE.COM." }},
+		{"RD, and another name", func(query *dns.Msg) { query.Question[0].Name = "example.org." }},
+		{"RD, and another type", func(query *dns.Msg) { query.Question[0].Qtype = dns.TypeAAAA }},
+		{"RD, and another class", func(query *dns.Msg) { query.Question[0].Qclass = dns.ClassCHAOS }},
+		{"no flag", func(query *dns.Msg) { query.RecursionDesired = false }},
+		{"RD and CD", func(query *dns.Msg) { query.CheckingDisabled = true }},
+		{"RD, AD and CD", func(query *dns.Msg) { query.AuthenticatedData, query.CheckingDisabled = true, true }},
+		// what a query does not have, and goes out as it came
+		{"RD and AA", func(query *dns.Msg) { query.Authoritative = true }},
+		{"RD and TC", func(query *dns.Msg) { query.Truncated = true }},
+		{"RD and RA", func(query *dns.Msg) { query.RecursionAvailable = true }},
+		{"RD and an RCODE", func(query *dns.Msg) { query.Rcode = dns.RcodeRefused }},
+		{"RD, and a record in the answer section", func(query *dns.Msg) { query.Answer = []dns.RR{text()} }},
+		{"RD, and a record in the authority section", func(query *dns.Msg) { query.Ns = []dns.RR{text()} }},
+		{"RD, and a record in the additional section", func(query *dns.Msg) { query.Extra = []dns.RR{text()} }},
+	}
+	records := []part{
+		{"no OPT record", nil},
+		sized(512, false), sized(513, false),
+		sized(upstreamUDPBufferFloor-1, false), sized(upstreamUDPBufferFloor, false), sized(upstreamUDPBufferFloor+1, false),
+		sized(4095, false), sized(4096, false),
+		sized(upstreamUDPBufferFloor, true), sized(4096, true),
+		{"an OPT record with another flag than DO", func(query *dns.Msg) {
+			query.SetEdns0(upstreamUDPBufferFloor, false).IsEdns0().Hdr.Ttl = 1 << 14
+		}},
+		{"an OPT record with a name", func(query *dns.Msg) {
+			query.SetEdns0(upstreamUDPBufferFloor, false).IsEdns0().Hdr.Name = "example.org."
+		}},
+	}
+	subnets := []part{
+		{"no client subnet", func(*dns.Msg) {}},
+		subnet("with the prefix 0 and no address family", 0, 0, 0),
+		subnet("0.0.0.0/0", 1, 0, 0),
+		subnet("192.0.2.1/0", 1, 0, 0, 192, 0, 2, 1),
+		subnet("0.0.0.0/0 with the scope 24", 1, 0, 24),
+		subnet("::/0", 2, 0, 0),
+		subnet("2001:db8::1/0", 2, 0, 0, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+		// the shortest prefixes that name a subnet, next to those that name none
+		subnet("128.0.0.0/1", 1, 1, 0, 128),
+		subnet("8000::/1", 2, 1, 0, 0x80),
+		subnet("192.0.2.0/24", 1, 24, 0, 192, 0, 2),
+		subnet("192.0.2.77/24", 1, 24, 0, 192, 0, 2, 77),
+		subnet("192.0.2.0/25", 1, 25, 0, 192, 0, 2, 0),
+		subnet("192.0.2.0/24 with the scope 24", 1, 24, 24, 192, 0, 2),
+		subnet("198.51.100.0/24", 1, 24, 0, 198, 51, 100),
+		subnet("192.0.16.0/20", 1, 20, 0, 192, 0, 16),
+		subnet("192.0.31.0/20", 1, 20, 0, 192, 0, 31),
+		subnet("192.0.2.77/32", 1, 32, 0, 192, 0, 2, 77),
+		subnet("2001:db8:0:100::/56", 2, 56, 0, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0x01),
+		subnet("2001:db8:0:1ff::1/56", 2, 56, 0, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0x01, 0xff, 0, 0, 0, 0, 0, 0, 0, 1),
+		subnet("2001:db8::1/128", 2, 128, 0, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
+	}
+	// an option that edns.forwardOptions names is on the query when it comes to the resolvers
+	others := []part{
+		{"no other option", func(*dns.Msg) {}},
+		option("the option 65001", &dns.EDNS0_LOCAL{Code: 65001, Data: []byte{1}}),
+		option("the option 65001 with other data", &dns.EDNS0_LOCAL{Code: 65001, Data: []byte{2}}),
+	}
+	clients := []string{"192.0.2.200", "192.0.2.201", "2001:db8:0:1aa::7"}
+	settings := []struct {
+		name string
+		ecs  config.ECS
+	}{
+		{"no ecs setting", config.ECS{}},
+		{"ecs.forward", config.ECS{Forward: true}},
+		{"ecs.ipv4Mask", config.ECS{IPv4Mask: 24}},
+		{"ecs.ipv6Mask", config.ECS{IPv6Mask: 56}},
+		{"both masks", config.ECS{IPv4Mask: 24, IPv6Mask: 56}},
+		{"ecs.forward and both masks", config.ECS{Forward: true, IPv4Mask: 24, IPv6Mask: 56}},
+		{"ecs.useAsClient", config.ECS{UseAsClient: true}},
+		{"ecs.useAsClient and both masks", config.ECS{UseAsClient: true, IPv4Mask: 24, IPv6Mask: 56}},
+	}
+
+	// asked is a query of the set as a client sends it, and what it has
+	type asked struct {
+		wire []byte
+		has  []string
+	}
+
+	// queries returns the set, which has each field and option that reaches an upstream: every
+	// header with every OPT record, and the optioned ones, with a record, with every client
+	// subnet and every other option
+	queries := func() []asked {
+		GinkgoHelper()
+
+		set := make([]asked, 0, len(optioned)*len(records)*len(subnets)*len(others)+len(headers)*len(records))
+
+		add := func(parts ...part) {
+			query := util.NewMsgWithQuestion("example.com.", A)
+			has := make([]string, len(parts))
+
+			for i, part := range parts {
+				has[i] = part.name
+
+				if part.set != nil {
+					part.set(query)
+				}
+			}
+
+			wire, err := query.Pack()
+			Expect(err).Should(Succeed())
+
+			set = append(set, asked{wire, has})
+		}
+
+		for _, header := range headers {
+			for _, record := range records {
+				add(header, record, subnets[0], others[0])
+			}
+		}
+
+		for _, header := range optioned {
+			add(header, records[0], subnets[0], others[0])
+
+			for _, record := range records[1:] {
+				for _, subnet := range subnets {
+					for _, other := range others {
+						add(header, record, subnet, other)
+					}
+				}
+			}
+		}
+
+		return set
+	}
+
+	// sent is what names a query by what goes out: its octets, and whether it has an OPT record
+	type sent struct {
+		wire   string
+		record bool
+	}
+
+	// as returns query, a query as it leaves the resolver of the client subnet, as the resolver of
+	// an upstream at the address to sends it over UDP, with the ID 0. apart is the same without
+	// what the key leaves out of a query as clients send it: the AD flag and the case of the name.
+	as := func(query *dns.Msg, to net.IP) (out, apart sent) {
+		over := util.CopyMsg(udpRequestWithBufferFloor(sentTo(query, to)))
+		over.Id = 0
+
+		wire, err := over.Pack()
+		if err != nil {
+			Fail("a query that goes out cannot be packed: " + err.Error())
+		}
+
+		over.AuthenticatedData = false
+		for i := range over.Question {
+			over.Question[i].Name = strings.ToLower(over.Question[i].Name)
+		}
+
+		lower, err := over.Pack()
+		if err != nil {
+			Fail("a query that goes out cannot be packed: " + err.Error())
+		}
+
+		record := query.IsEdns0() != nil
+
+		return sent{string(wire), record}, sent{string(lower), record}
+	}
+
+	// differ says in what two queries of the set differ
+	differ := func(first, second []string) string {
+		in := make([]string, 0, len(first))
+
+		for i := range first {
+			if first[i] != second[i] {
+				in = append(in, first[i]+" <> "+second[i])
+			}
+		}
+
+		return strings.Join(in, "; ")
+	}
+
+	DescribeTable("is one for the queries that go out as the same octets, and another for every other query",
+		func(ctx context.Context, to net.IP) {
+			// the pairs of queries that the key names otherwise than they go out, each by what the
+			// two differ in, with the ecs settings under which it is such a pair
+			pairs := map[string][]string{}
+			pair := func(how, setting string) {
+				if !slices.Contains(pairs[how], setting) {
+					pairs[how] = append(pairs[how], setting)
+				}
+			}
+
+			set := queries()
+
+			for _, setting := range settings {
+				failures := NewFailureCache(config.Caching{CacheTimeFailure: config.Duration(time.Minute)}, setting.ecs)
+				last := &below{typed: withType("below")}
+				sut := Chain(
+					NewECSClientResolver(setting.ecs), NewECSResolver(setting.ecs), NewFailureCacheResolver(failures, last), last,
+				)
+
+				// the first query of each key, and of each way to go out
+				type first struct {
+					key   failureID
+					apart sent
+					has   []string
+				}
+
+				byKey, byOctets := map[failureID]first{}, map[sent]first{}
+
+				for _, query := range set {
+					for _, client := range clients {
+						request := &Request{ClientIP: net.ParseIP(client), Req: new(dns.Msg), Protocol: RequestProtocolUDP}
+						if err := request.Req.Unpack(query.wire); err != nil {
+							Fail("a query of the set cannot be unpacked: " + err.Error())
+						}
+
+						this := first{has: append(slices.Clone(query.has), "from "+client)}
+
+						// the key is the one under which the resolver keeps the failure of the query
+						failures.Clear()
+
+						if _, err := sut.Resolve(ctx, request); err == nil {
+							Fail("a query of the set got a reply")
+						}
+
+						keys := failures.entries[failureOfUpstreams].held.Keys()
+						if len(keys) != 1 {
+							Fail(fmt.Sprintf("%d keys for the query with %s", len(keys), strings.Join(this.has, ", ")))
+						}
+
+						this.key = keys[0]
+
+						var out sent
+
+						out, this.apart = as(last.request.Req, to)
+
+						if other, found := byOctets[out]; !found {
+							byOctets[out] = this
+						} else if other.key != this.key {
+							pair("the same octets go out, under two keys: "+differ(other.has, this.has), setting.name)
+						}
+
+						if other, found := byKey[this.key]; !found {
+							byKey[this.key] = this
+						} else if other.apart != this.apart {
+							pair("other octets go out, under one key: "+differ(other.has, this.has), setting.name)
+						}
+
+						// The resolver of validation names a query above the resolver of the client subnet,
+						// with the option that goes out (see askedQuery.validationKey), when every query has
+						// an OPT record: that is the same name.
+						if request.Req.IsEdns0() == nil {
+							continue
+						}
+
+						above := failureKey(failureOfUpstreams, "", request.Req, upstreamOption(&setting.ecs, request))
+						if above != this.key {
+							pair("another key above the resolver of the client subnet: "+strings.Join(this.has[1:], ", "), setting.name)
+						}
+					}
+				}
+			}
+
+			found := make([]string, 0, len(pairs))
+			for _, how := range slices.Sorted(maps.Keys(pairs)) {
+				found = append(found, how+" (with "+strings.Join(pairs[how], ", ")+")")
+			}
+
+			Expect(found).Should(BeEmpty(), "%d kinds of pairs:\n%s", len(found), strings.Join(found, "\n"))
+		},
+		Entry("to an upstream at an IPv4 address", net.ParseIP("192.0.2.53")),
+		Entry("to an upstream at an IPv6 address", net.ParseIP("2001:db8::53")),
+	)
+
+	// What the key is compared with above is what an upstream gets: here the queries of the set go
+	// to one over UDP, through the resolver of an upstream itself
+	It("is compared with the octets that come to an upstream over UDP", func(ctx context.Context) {
+		var got atomic.Pointer[dns.Msg]
+
+		server := NewMockUDPUpstreamServer().WithAnswerFn(func(request *dns.Msg) *dns.Msg {
+			got.Store(util.CopyMsg(request))
+
+			// no failure that is asked for again over TCP, or without the client subnet
+			return new(dns.Msg).SetRcode(request, dns.RcodeNotImplemented)
+		})
+		at := server.Start()
+
+		patient := defaultUpstreamsConfig
+		patient.Timeout = config.Duration(2 * time.Second)
+
+		last := &below{typed: withType("below")}
+		sut := Chain(
+			NewECSResolver(config.ECS{}), last,
+			newUpstreamResolverUnchecked(newUpstreamConfig(at, patient), systemResolverBootstrap),
+		)
+
+		for _, query := range queries() {
+			request := &Request{ClientIP: net.ParseIP(clients[0]), Req: new(dns.Msg), Protocol: RequestProtocolUDP}
+			Expect(request.Req.Unpack(query.wire)).Should(Succeed())
+			Expect(sut.Resolve(ctx, request)).Should(HaveReturnCode(dns.RcodeNotImplemented))
+
+			came := got.Load()
+			came.Id = 0
+
+			wire, err := came.Pack()
+			Expect(err).Should(Succeed())
+
+			out, _ := as(last.request.Req, net.ParseIP(at.Host))
+			Expect(string(wire)).Should(Equal(out.wire), strings.Join(query.has, ", "))
+		}
 	})
 })
