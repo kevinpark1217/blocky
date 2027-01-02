@@ -593,12 +593,14 @@ func plainQuery(query *dns.Msg, opt *dns.OPT) bool {
 	return true
 }
 
-// formOf returns the digest of query, a query that is no plain one, as it goes to an upstream
-// with subnet (see withSubnet) and is packed there: two such queries have one digest if and only
-// if they are one message to the upstream, but for the ID and the case of the name of a
-// question. packed is false for a message that cannot be packed.
+// formOf returns the digest of query, a query that is no plain one, as it goes to an upstream:
+// with subnet (see withSubnet), made by what makes the query that is sent over UDP (see sentTo,
+// udpRequestWithBufferFloor), and packed. Two such queries have one digest if and only if they
+// are one message to the upstream, but for the ID and the case of the name of a question.
+// packed is false for a message that cannot be packed.
 func formOf(query *dns.Msg, subnet *dns.EDNS0_SUBNET) (form [sha256.Size]byte, packed bool) {
-	sent := withSubnet(query, subnet)
+	// to no address: what depends on the address of an upstream is then the same for every query
+	sent := udpRequestWithBufferFloor(sentTo(withSubnet(query, subnet), nil))
 	if sent == query {
 		sent = util.CopyMsg(query)
 	}

@@ -1203,6 +1203,21 @@ var _ = Describe("A resolution failure", func() {
 			Expect(other(func(query *dns.Msg) { query.AuthenticatedData = true })).ShouldNot(Equal(sent))
 			Expect(other(func(query *dns.Msg) { query.IsEdns0().SetUDPSize(4096) })).ShouldNot(Equal(sent))
 			Expect(other(func(query *dns.Msg) { query.Id = 4711 })).Should(Equal(sent))
+
+			// the message to the upstream is the one that is sent over UDP: with upstreamUDPBufferFloor
+			// for a smaller size, and with the client subnet option of the transport for one without address
+			Expect(other(func(query *dns.Msg) { query.IsEdns0().SetUDPSize(512) })).Should(Equal(sent))
+
+			without := func(family uint16, address net.IP) failureID {
+				option := &dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: family, Address: address}
+
+				return named(failureOfUpstreams, "", option, func(query *dns.Msg) {
+					query.IsEdns0().Option = append(query.IsEdns0().Option, &dns.EDNS0_LOCAL{Code: 65001, Data: []byte{1}})
+				})
+			}
+
+			Expect(without(1, net.IPv4zero)).Should(Equal(without(2, net.IPv6zero)))
+			Expect(without(1, net.IPv4zero)).ShouldNot(Equal(sent))
 		})
 
 		It("is that of one message in another form, whatever its ID and the case of its name, and of no other", func() {
