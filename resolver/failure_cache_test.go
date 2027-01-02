@@ -1077,6 +1077,31 @@ var _ = Describe("A resolution failure", func() {
 			Expect(named(failureOfUpstreams, "", subnet("198.51.100.0"), unchanged)).ShouldNot(Equal(with))
 		})
 
+		// What goes out of a client subnet option names the query, and no more of it (see sentSubnet)
+		It("has of a client subnet option what goes out of it", func() {
+			with := func(family uint16, address string, prefix, scope uint8) failureID {
+				return named(failureOfUpstreams, "", &dns.EDNS0_SUBNET{
+					Code: dns.EDNS0SUBNET, Family: family, Address: net.ParseIP(address), SourceNetmask: prefix, SourceScope: scope,
+				}, unchanged)
+			}
+
+			// with a prefix of 0 the option of the transport goes out, whatever came
+			none := with(1, "0.0.0.0", 0, 0)
+			Expect(with(2, "::", 0, 0)).Should(Equal(none))
+			Expect(with(0, "0.0.0.0", 0, 0)).Should(Equal(none))
+			Expect(with(1, "192.0.2.1", 0, 24)).Should(Equal(none))
+			Expect(none).ShouldNot(Equal(named(failureOfUpstreams, "", nil, unchanged)))
+
+			// any other goes out with its family, its prefix, its scope and the address bits of the prefix
+			one := with(1, "192.0.2.0", 24, 0)
+			Expect(with(1, "192.0.2.77", 24, 0)).Should(Equal(one))
+			Expect(with(1, "192.0.3.0", 24, 0)).ShouldNot(Equal(one))
+			Expect(with(1, "192.0.2.0", 25, 0)).ShouldNot(Equal(one))
+			Expect(with(1, "192.0.2.0", 24, 24)).ShouldNot(Equal(one))
+			Expect(with(2, "::ffff:192.0.2.0", 120, 0)).ShouldNot(Equal(one))
+			Expect(with(2, "2001:db8:0:1ff::1", 56, 0)).Should(Equal(with(2, "2001:db8:0:100::", 56, 0)))
+		})
+
 		DescribeTable("has the form of a query that is none of a resolver's client",
 			func(change func(query *dns.Msg)) {
 				plain := named(failureOfUpstreams, "", nil, unchanged)

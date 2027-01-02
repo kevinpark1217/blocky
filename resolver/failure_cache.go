@@ -453,7 +453,8 @@ func (id failureID) none() bool {
 	return id.kind == 0
 }
 
-// subnetID is the client subnet of a failureID. The zero value is no subnet.
+// subnetID is the client subnet option of a failureID, as it goes out (see sentSubnet). The zero
+// value is no option.
 type subnetID struct {
 	sent    bool
 	family  uint16
@@ -466,10 +467,10 @@ type subnetID struct {
 // case, the type and the class (RFC 9520 §3.2), and what else of the query a reply of an
 // upstream can depend on: the RD, CD and DO flags, whether the query has an OPT record, the
 // payload size that it goes out with over UDP (see udpPayloadSize), and subnet, the client
-// subnet that goes to the upstream. The AD flag is no part of it. A plain query has nothing else
-// (see plainQuery). A query in another form has the digest of all of it as it goes out in its
-// key too (see formOf), and no key, the zero value, if it cannot be packed: it goes to no
-// upstream.
+// subnet option that goes to the upstream, as it goes out (see sentSubnet). The AD flag is no
+// part of it. A plain query has nothing else (see plainQuery). A query in another form has the
+// digest of all of it as it goes out in its key too (see formOf), and no key, the zero value,
+// if it cannot be packed: it goes to no upstream.
 func failureKey(kind failureKind, group string, query *dns.Msg, subnet *dns.EDNS0_SUBNET) failureID {
 	const (
 		flagRD = 1
@@ -505,13 +506,7 @@ func failureKey(kind failureKind, group string, query *dns.Msg, subnet *dns.EDNS
 	}
 
 	if subnet != nil {
-		// one address for the two forms in which a slice holds an IPv4 address
-		address, _ := netip.AddrFromSlice(subnet.Address)
-
-		key.subnet = subnetID{
-			sent: true, family: subnet.Family, netmask: subnet.SourceNetmask, scope: subnet.SourceScope,
-			address: address.Unmap(),
-		}
+		key.subnet = sentSubnet(subnet)
 	}
 
 	if !plainQuery(query, opt) {
@@ -524,6 +519,20 @@ func failureKey(kind failureKind, group string, query *dns.Msg, subnet *dns.EDNS
 	}
 
 	return key
+}
+
+// sentSubnet returns what a key has of subnet, a client subnet option: what goes out of it. One
+// with a prefix of 0 goes out as the option of its transport, whatever else it has (see sentTo),
+// and any other with the address bits of its prefix alone, in the form of its address family.
+func sentSubnet(subnet *dns.EDNS0_SUBNET) subnetID {
+	if subnet.SourceNetmask == 0 {
+		return subnetID{sent: true}
+	}
+
+	return subnetID{
+		sent: true, family: subnet.Family, netmask: subnet.SourceNetmask, scope: subnet.SourceScope,
+		address: ClientSubnet(subnet).Addr(),
+	}
 }
 
 // canonicalName returns name in the form in which two spellings of one name are the same
